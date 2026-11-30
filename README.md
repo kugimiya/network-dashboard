@@ -272,7 +272,8 @@ any step below.
 
 ### 0. Prerequisites
 
-- Node.js **22+**, `pnpm`, a TLS-terminating reverse proxy (Caddy / nginx / Traefik), and
+- Node.js **22+**, `pnpm`, a TLS-terminating **nginx** on the host (with your existing
+  certificates and optional auth), and
   two DNS names pointing at the same server:
   - `dashboard.example.com` — the UI + `/api`
   - `proxy.example.com` — proxied apps only
@@ -350,23 +351,31 @@ Registration is also automatically closed as soon as any account exists.
 
 ### 5. Reverse proxy configuration
 
-Forward **both** hostnames to `127.0.0.1:8080`, preserve the `Host` header and set
-`X-Forwarded-Proto`/`X-Forwarded-For`. The app routes by hostname, so the dashboard and the
-proxy must not be mixed.
+Both hostnames must proxy to `127.0.0.1:8080` while preserving the original `Host` header
+and setting `X-Forwarded-Proto` / `X-Forwarded-For`. The app routes by hostname, so the
+dashboard and proxy origins must not be mixed. A complete example is in
+[`deploy/nginx.conf.example`](./deploy/nginx.conf.example); the essentials:
 
-Minimal Caddy example:
-
-```caddy
-dashboard.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-proxy.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
+```nginx
+proxy_pass http://127.0.0.1:8080;
+proxy_http_version 1.1;
+proxy_set_header Host $host;                    # mandatory
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header Upgrade $http_upgrade;         # WebSocket tunnels
+proxy_set_header Connection $connection_upgrade;
 ```
 
-nginx must use `proxy_set_header Host $host;` plus `X-Forwarded-Proto $scheme;` and
-`X-Forwarded-For $proxy_add_x_forwarded_for;`.
+Additional requirements:
+
+- **SSE** (`/api/events`, `/api/services/:id/docker-logs/stream`) must not be buffered or
+  timed out: `proxy_buffering off; proxy_cache off; gzip off; proxy_read_timeout 1h;`
+  (a dedicated `location` is included in the example).
+- `proxy_http_version 1.1` is required for SSE and WebSocket.
+- If nginx performs its own auth (`auth_basic`), keep it on the dashboard host. On the
+  **proxy** host set `proxy_set_header Authorization "";` so your nginx credentials are not
+  forwarded to third-party proxied apps.
+- Do not cache API/proxy responses at the nginx layer.
 
 ### 6. Verify after deploy
 
@@ -395,9 +404,10 @@ Then check in a browser / with curl:
 
 ## Docker Compose deployment (recommended)
 
-`docker-compose.yml` runs the app plus Caddy (automatic HTTPS for both hostnames). The
-image builds the server and frontend, installs the Docker CLI + Compose plugin, and runs as
-the unprivileged `node` user with a read-only root filesystem.
+`docker-compose.yml` runs only the app; TLS and (optionally) extra auth are handled by the
+existing **host nginx**. The image builds the server and frontend, installs the Docker CLI +
+Compose plugin, and runs as the unprivileged `node` user with a read-only root filesystem.
+The container publishes `127.0.0.1:${APP_PORT}` for nginx to proxy to.
 
 ### 1. Configure
 
@@ -407,7 +417,9 @@ cp deploy/compose.env.example .env
 
 Edit `.env`:
 
-- `DASHBOARD_DOMAIN`, `PROXY_DOMAIN` — DNS A/AAAA records pointing at this host.
+- `DASHBOARD_DOMAIN`, `PROXY_DOMAIN` — DNS A/AAAA records pointing at this host; both are
+  served by your existing nginx with TLS certificates.
+- `APP_PORT` — loopback port the container publishes (default `8080`); nginx proxies to it.
 - `DOCKER_GID` — host socket group: `stat -c '%g' /var/run/docker.sock` (Linux).
 - `STACKS_ROOT` — host directory containing local compose stacks (mounted at `/srv`).
   Any `workdir`/`composeFile` stored for **local** stacks must be reachable inside the
@@ -423,8 +435,11 @@ docker compose up -d
 docker compose logs -f app
 ```
 
-Caddy obtains certificates on first start (ports 80/443 must be reachable). The app is not
-published directly; all traffic enters through Caddy.
+The app listens on `127.0.0.1:${APP_PORT}` only. Install the nginx config from
+[`deploy/nginx.conf.example`](./deploy/nginx.conf.example) (adjust domains/cert paths),
+run `nginx -t && systemctl reload nginx`, and make sure **both** `dashboard.*` and `proxy.*`
+proxy to that port with `Host` preserved. nginx remains responsible for TLS and any
+`auth_basic` you already use.
 
 ### 3. Bootstrap the admin, then close setup
 

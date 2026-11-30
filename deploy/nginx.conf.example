@@ -1,0 +1,111 @@
+# /etc/nginx/conf.d/network-dashboard.conf
+#
+# Two hostnames -> one app container (127.0.0.1:8080). The app routes by Host, so
+# `proxy_set_header Host $host;` is mandatory on BOTH server blocks.
+#
+# - dashboard.$DOMAIN : UI + /api (dashboard session cookie)
+# - proxy.$DOMAIN     : proxied applications only (separate origin, own per-service cookie)
+#
+# TLS/ACME is assumed to be configured already (certbot, acme.sh, existing certs, ...).
+# If you terminate auth in nginx, see the Authorization note at the bottom.
+# `listen ... ssl http2;` works on all nginx versions (on >=1.25 it is still accepted).
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# Optionally redirect plain HTTP to HTTPS.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name dashboard.example.com proxy.example.com;
+    return 301 https://$host$request_uri;
+}
+
+# ---------------------------------------------------------------------------------------------
+# Dashboard: UI + API + SSE
+# ---------------------------------------------------------------------------------------------
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name dashboard.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/dashboard.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/dashboard.example.com/privkey.pem;
+
+    client_max_body_size 2m;
+    server_tokens off;
+
+    # Server-Sent Events (/api/events, docker log streams): must not be buffered or timed
+    # out. Keep this block before the generic location.
+    location ~ ^/api/(events|services/[^/]+/docker-logs/stream)$ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Proxy origin: proxied apps (HTTP + WebSocket)
+# ---------------------------------------------------------------------------------------------
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name proxy.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/proxy.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/proxy.example.com/privkey.pem;
+
+    client_max_body_size 10m;
+    server_tokens off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        # Proxied apps may stream (SSE/websocket); disable nginx buffering.
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        # Do NOT leak nginx basic-auth credentials to third-party proxied apps:
+        proxy_set_header Authorization "";
+    }
+}
+
+# Notes:
+# - If nginx performs its own auth (e.g. auth_basic), add it to the dashboard server.
+#   The app still enforces its own session + CSRF; nginx auth is an extra layer.
+# - Clearing `Authorization` on the proxy origin is important with auth_basic: otherwise
+#   the nginx credentials would be forwarded to every proxied third-party app.
+# - `proxy_set_header Host $host;` must stay: without it the app cannot tell the dashboard
+#   origin from the proxy origin.

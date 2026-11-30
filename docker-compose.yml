@@ -1,10 +1,11 @@
-# Production stack: the app plus a Caddy TLS terminator.
+# Production stack for an existing host nginx (TLS + optional auth terminated by nginx).
 #
 #   cp deploy/compose.env.example .env   # then edit domains / DOCKER_GID
 #   docker compose build
 #   docker compose up -d
 #
-# Both hostnames route to the same container; the app isolates dashboard vs proxy by Host.
+# The app is published only on 127.0.0.1:8080. nginx must forward BOTH hostnames
+# (dashboard + proxy) to it and preserve the Host header. See deploy/nginx.conf.example.
 name: network-dashboard
 
 services:
@@ -34,13 +35,16 @@ services:
       PROXY_HOST: ${PROXY_DOMAIN:?Set PROXY_DOMAIN in .env}
       PROXY_PROTOCOL: https
 
-      # Caddy is the only ingress and sets X-Forwarded-*.
+      # nginx is the only ingress and sets X-Forwarded-*.
       TRUST_PROXY: "true"
       COOKIE_SECURE: "true"
 
       SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-7}
       SETUP_DISABLED: ${SETUP_DISABLED:-false}
       SSH_HOST_KEY_POLICY: ${SSH_HOST_KEY_POLICY:-accept-new}
+    ports:
+      # Loopback only: nginx on the host is the public entrypoint.
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
     volumes:
       - app-data:/app/apps/server/data
       # Local Docker Compose management (root-equivalent). Omit if you only manage
@@ -78,34 +82,6 @@ services:
         limits:
           cpus: "${APP_CPUS:-2}"
           memory: ${APP_MEMORY:-1g}
-    networks:
-      - internal
-
-  caddy:
-    image: caddy:2-alpine
-    restart: unless-stopped
-    depends_on:
-      app:
-        condition: service_healthy
-    environment:
-      DASHBOARD_DOMAIN: ${DASHBOARD_DOMAIN:?Set DASHBOARD_DOMAIN in .env}
-      PROXY_DOMAIN: ${PROXY_DOMAIN:?Set PROXY_DOMAIN in .env}
-      ACME_EMAIL: ${ACME_EMAIL:-}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
-    networks:
-      - internal
 
 volumes:
   app-data:
-  caddy-data:
-  caddy-config:
-
-networks:
-  internal:
