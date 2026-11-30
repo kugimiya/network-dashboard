@@ -1,0 +1,1 @@
+ALTER TABLE `machines` ADD `sudo_password` text;

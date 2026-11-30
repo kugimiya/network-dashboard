@@ -1,0 +1,1 @@
+ALTER TABLE `machines` ADD `os` text DEFAULT 'linux' NOT NULL;
