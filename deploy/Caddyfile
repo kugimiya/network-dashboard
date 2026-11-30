@@ -1,0 +1,16 @@
+{
+	# Uncomment to receive ACME certificate-expiry mail.
+	# email {$ACME_EMAIL}
+}
+
+# Dashboard UI + /api (session cookie lives here).
+{$DASHBOARD_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8080
+}
+
+# Proxied applications only (separate origin, per-service auth cookie).
+{$PROXY_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8080
+}

@@ -13,8 +13,8 @@ export function Setup() {
     event.preventDefault();
     setError(null);
 
-    if (password.length < 8) {
-      setError('Use at least 8 characters for the password.');
+    if (password.length < 12) {
+      setError('Use at least 12 characters for the password.');
       return;
     }
     if (password !== confirmPassword) {
@@ -66,7 +66,7 @@ export function Setup() {
             autoComplete="new-password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
-            minLength={8}
+            minLength={12}
             maxLength={255}
             required
           />
@@ -79,7 +79,7 @@ export function Setup() {
             autoComplete="new-password"
             value={confirmPassword}
             onChange={(event) => setConfirmPassword(event.target.value)}
-            minLength={8}
+            minLength={12}
             maxLength={255}
             required
           />

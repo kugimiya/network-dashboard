@@ -69,7 +69,7 @@ function ServiceCard({
         {service.targetUrl ? (
           <a
             className="button small ghost"
-            href={`/proxy/${service.slug}/`}
+            href={`/api/proxy-open/${service.slug}`}
             target="_blank"
             rel="noreferrer"
           >

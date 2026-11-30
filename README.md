@@ -36,6 +36,10 @@ pnpm build
 NODE_ENV=production pnpm start   # http://localhost:8080
 ```
 
+> Internet-facing deployments must follow the mandatory
+> [Deployment](#deployment-internet-facing--mandatory-steps) section: separate
+> `dashboard.*` / `proxy.*` hostnames, TLS, encrypted secrets and a bootstrapped admin.
+
 ```bash
 curl localhost:8080/api/health
 ```
@@ -261,16 +265,184 @@ Afterwards use the normal login screen (`POST /api/auth/login`). Delete
 - `machines` stores host connection details and labels. Migration `0003` adds both relations
   and is backward-compatible; existing services/stacks remain unassigned.
 
-### HTTPS / LAN deployment
+## Deployment (internet-facing) — mandatory steps
 
-The server speaks plain HTTP. Terminate TLS in front of it (Caddy, nginx, Traefik) and
-forward to `127.0.0.1:8080`, keeping the `Host` header and setting `X-Forwarded-Proto`.
+The app controls SSH, Docker and `sudo`, so treat it as a root-equivalent tool. Do not skip
+any step below.
 
-- Run with `NODE_ENV=production` so the session cookie gets the `Secure` flag.
-- Only `/api/health` and `POST /api/auth/login` are public; everything else requires a session.
-- Bind to the LAN only if you intend it: `HOST=0.0.0.0` exposes machine control, so use a
-  strong super-admin password and never expose the dashboard directly to the internet.
-- `WEB_DIST_PATH` points at the built frontend (`../web/dist` relative to `apps/server`).
+### 0. Prerequisites
+
+- Node.js **22+**, `pnpm`, a TLS-terminating reverse proxy (Caddy / nginx / Traefik), and
+  two DNS names pointing at the same server:
+  - `dashboard.example.com` — the UI + `/api`
+  - `proxy.example.com` — proxied apps only
+- Never expose port `8080` directly to the internet.
+
+### 1. Build
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+```
+
+### 2. Create the production environment
+
+```bash
+cp .env.example apps/server/.env
+```
+
+Set at minimum:
+
+```env
+NODE_ENV=production
+PORT=8080
+HOST=127.0.0.1            # only reachable through the reverse proxy
+
+DASHBOARD_HOST=dashboard.example.com
+PROXY_HOST=proxy.example.com
+PROXY_PROTOCOL=https
+
+TRUST_PROXY=true          # only if the proxy is trusted and sets X-Forwarded-*
+COOKIE_SECURE=true
+
+DATABASE_PATH=./data/dashboard.db
+SECRET_KEY_PATH=./data/secret.key
+SSH_KNOWN_HOSTS_PATH=./data/known_hosts
+SSH_HOST_KEY_POLICY=strict
+SETUP_DISABLED=false      # flip to true after the admin account exists
+```
+
+The app refuses to start with `COOKIE_SECURE=false` in production, and warns if
+`PROXY_HOST` is missing (which would disable origin isolation).
+
+### 3. Prepare directories, secrets and permissions
+
+```bash
+mkdir -p apps/server/data
+chmod 700 apps/server/data
+# The app generates data/secret.key (0600) and data/known_hosts on first boot.
+```
+
+- Run the server as a **dedicated unprivileged user**.
+- Note: membership in the `docker` group is root-equivalent. Prefer a hardened remote
+  Docker endpoint instead of the host socket where possible.
+- Back up `data/secret.key` **separately** from the database. Without it, stored SSH/sudo
+  secrets cannot be decrypted.
+- If using `SSH_HOST_KEY_POLICY=strict`, pre-populate `data/known_hosts` (JSON map of
+  `host:port` → fingerprint, lowercase `sha256:` prefix):
+
+  ```bash
+  ssh-keyscan -p 22 192.168.1.10 2>/dev/null | ssh-keygen -lf - | awk '{print $2}'
+  # SHA256:AbC...  ->  store as {"192.168.1.10:22":"sha256:AbC..."}
+  ```
+
+  For the first rollout you may temporarily use `SSH_HOST_KEY_POLICY=accept-new`: the key is
+  pinned on first connection and later changes are rejected.
+
+### 4. Bootstrap the admin before exposing the service
+
+1. Start the server with `SETUP_DISABLED=false`, bound to `127.0.0.1` (or behind an
+   IP allowlist at the proxy).
+2. Open the dashboard and register the super-admin (password ≥ 12 chars).
+3. Set `SETUP_DISABLED=true` and restart. Setup is then permanently closed.
+
+Registration is also automatically closed as soon as any account exists.
+
+### 5. Reverse proxy configuration
+
+Forward **both** hostnames to `127.0.0.1:8080`, preserve the `Host` header and set
+`X-Forwarded-Proto`/`X-Forwarded-For`. The app routes by hostname, so the dashboard and the
+proxy must not be mixed.
+
+Minimal Caddy example:
+
+```caddy
+dashboard.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+proxy.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+nginx must use `proxy_set_header Host $host;` plus `X-Forwarded-Proto $scheme;` and
+`X-Forwarded-For $proxy_add_x_forwarded_for;`.
+
+### 6. Verify after deploy
+
+```bash
+curl -fsS https://dashboard.example.com/api/health
+```
+
+Then check in a browser / with curl:
+
+- `https://dashboard.example.com/api/auth/setup-status` → `needsSetup:false`.
+- Session cookie is `HttpOnly; Secure; SameSite=Lax`.
+- `https://dashboard.example.com/proxy/<slug>/` → **404** (path-based proxy is disabled).
+- `https://proxy.example.com/proxy/<slug>/` without a session → **401**.
+- Opening a service in the UI works (one-time ticket → per-service proxy cookie).
+- `https://proxy.example.com/api/services` → **404** (API is never exposed on the proxy host).
+- Response headers include CSP, `nosniff`, COOP/CORP and HSTS over HTTPS.
+
+### 7. Backups and updates
+
+- Back up together but store separately: `dashboard.db` (+ `-wal`/`-shm`), `data/secret.key`,
+  `data/known_hosts`. Lose the key → secrets are unrecoverable; leak the key together with
+  the DB → full SSH compromise.
+- On update: `pnpm install --frozen-lockfile && pnpm build && pnpm audit --prod`, then
+  restart; migrations run automatically on boot.
+- Rotate the super-admin password/credentials if the host or backups were ever exposed.
+
+## Docker Compose deployment (recommended)
+
+`docker-compose.yml` runs the app plus Caddy (automatic HTTPS for both hostnames). The
+image builds the server and frontend, installs the Docker CLI + Compose plugin, and runs as
+the unprivileged `node` user with a read-only root filesystem.
+
+### 1. Configure
+
+```bash
+cp deploy/compose.env.example .env
+```
+
+Edit `.env`:
+
+- `DASHBOARD_DOMAIN`, `PROXY_DOMAIN` — DNS A/AAAA records pointing at this host.
+- `DOCKER_GID` — host socket group: `stat -c '%g' /var/run/docker.sock` (Linux).
+- `STACKS_ROOT` — host directory containing local compose stacks (mounted at `/srv`).
+  Any `workdir`/`composeFile` stored for **local** stacks must be reachable inside the
+  container at the same absolute path; add more bind mounts if they live elsewhere.
+- `SSH_HOST_KEY_POLICY` — starts as `accept-new`; switch to `strict` once
+  `known_hosts` is populated.
+
+### 2. Build and start
+
+```bash
+docker compose build
+docker compose up -d
+docker compose logs -f app
+```
+
+Caddy obtains certificates on first start (ports 80/443 must be reachable). The app is not
+published directly; all traffic enters through Caddy.
+
+### 3. Bootstrap the admin, then close setup
+
+1. Open `https://$DASHBOARD_DOMAIN` and register the super-admin (password ≥ 12 chars).
+2. Set `SETUP_DISABLED=true` in `.env`.
+3. `docker compose up -d` (recreates the container with the new env).
+
+### 4. Operate
+
+- Data lives in the `network-dashboard_app-data` volume (`dashboard.db`, `secret.key`,
+  `known_hosts`). Back it up together with the key, stored separately.
+- `docker compose pull` / `docker compose build --pull` + `up -d` to update.
+- Health: `docker compose ps` and `curl -fsS https://$DASHBOARD_DOMAIN/api/health`.
+
+> **Security:** mounting `/var/run/docker.sock` is root-equivalent on the host. Remove
+> that mount and the `group_add` entry if you only manage remote machines over SSH. Run the
+> stack on a dedicated host, keep `.env` out of version control, and never publish the app
+> port directly.
 
 All planned phases are implemented. The API, proxy, and frontend ship from a single
-Fastify process in production (`pnpm build && pnpm start`).
+Fastify process in production (`pnpm build && pnpm start`, or the Docker image above).

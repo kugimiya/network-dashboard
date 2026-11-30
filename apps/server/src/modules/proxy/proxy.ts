@@ -2,8 +2,19 @@ import http from 'node:http';
 import https from 'node:https';
 import type { Duplex } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { getAuthByToken, SESSION_COOKIE } from '../auth/service.js';
+import { z } from 'zod';
+import { HttpError } from '../../lib/errors.js';
+import { getAuthByToken, SESSION_COOKIE, type AuthContext } from '../auth/service.js';
+import { deleteSessionById, findSessionWithUser } from '../auth/repository.js';
 import { getServiceBySlug } from '../services/repository.js';
+import {
+  consumeProxyTicket,
+  createProxyTicket,
+  issueProxySession,
+  PROXY_AUTH_PATH,
+  proxyCookieName,
+  verifyProxySession,
+} from './proxy-auth.js';
 import { rewriteCss, rewriteHtml, rewriteJs, rewriteLocation, rewriteSetCookie } from './rewriter.js';
 
 const MAX_REWRITE_BYTES = 5 * 1024 * 1024;
@@ -65,9 +76,25 @@ function getCookieValue(header: string | undefined, name: string): string | unde
   return undefined;
 }
 
+/** Lowercased hostname without a port, safe for comparing against configured hosts. */
+export function normalizeHost(value: string | undefined | null): string {
+  if (!value) {
+    return '';
+  }
+  const first = value.split(',')[0]?.trim() ?? '';
+  const withoutScheme = first.replace(/^[a-z]+:\/\//i, '');
+  if (withoutScheme.startsWith('[')) {
+    const end = withoutScheme.indexOf(']');
+    return end >= 0 ? withoutScheme.slice(0, end + 1).toLowerCase() : withoutScheme.toLowerCase();
+  }
+  return withoutScheme.split(':')[0]?.toLowerCase() ?? '';
+}
+
 function buildRequestHeaders(
   incoming: http.IncomingHttpHeaders,
   target: URL,
+  clientIp: string,
+  protocol: string,
 ): http.OutgoingHttpHeaders {
   const headers: http.OutgoingHttpHeaders = {};
 
@@ -77,6 +104,10 @@ function buildRequestHeaders(
     }
     const lower = key.toLowerCase();
     if (HOP_BY_HOP.has(lower) || lower === 'accept-encoding') {
+      continue;
+    }
+    // Never leak the dashboard's session/CSRF or a spoofable forwarding chain upstream.
+    if (lower === 'x-csrf-token' || lower === 'x-forwarded-for' || lower === 'x-forwarded-host' || lower === 'x-forwarded-proto') {
       continue;
     }
     if (lower === 'cookie') {
@@ -89,10 +120,8 @@ function buildRequestHeaders(
   headers.host = target.host;
   headers['accept-encoding'] = 'identity';
   headers['x-forwarded-host'] = incoming.host ?? '';
-  headers['x-forwarded-proto'] = incoming['x-forwarded-proto'] ?? 'http';
-  if (incoming['x-forwarded-for']) {
-    headers['x-forwarded-for'] = `${String(incoming['x-forwarded-for'])}, ${incoming.host ?? ''}`;
-  }
+  headers['x-forwarded-proto'] = protocol;
+  headers['x-forwarded-for'] = clientIp;
 
   // Some upstreams validate Origin/Referer; point them at the real target.
   if (incoming.origin) {
@@ -301,7 +330,12 @@ export async function handleHttpProxy(
     return;
   }
 
-  const outgoingHeaders = buildRequestHeaders(request.raw.headers, target);
+  const outgoingHeaders = buildRequestHeaders(
+    request.raw.headers,
+    target,
+    request.ip,
+    request.protocol,
+  );
   const transport = target.protocol === 'https:' ? https : http;
 
   reply.hijack();
@@ -352,6 +386,34 @@ function trackSocket(socket: Duplex, tunnels: Set<Duplex>): void {
   });
 }
 
+function authFromSessionId(app: FastifyInstance, sessionId: string): AuthContext | null {
+  const found = findSessionWithUser(app.db, sessionId);
+  if (!found) {
+    return null;
+  }
+  if (found.session.expiresAt.getTime() <= Date.now()) {
+    deleteSessionById(app.db, found.session.id);
+    return null;
+  }
+  return {
+    session: found.session,
+    user: { id: found.user.id, username: found.user.username },
+  };
+}
+
+/** Proxy-origin auth: signed cookie bound to a service slug and a live dashboard session. */
+export function getProxyAuth(
+  app: FastifyInstance,
+  cookieHeader: string | undefined,
+  slug: string,
+): AuthContext | null {
+  const claims = verifyProxySession(getCookieValue(cookieHeader, proxyCookieName(slug)), slug);
+  if (!claims) {
+    return null;
+  }
+  return authFromSessionId(app, claims.sessionId);
+}
+
 async function handleUpgrade(
   app: FastifyInstance,
   request: http.IncomingMessage,
@@ -371,8 +433,24 @@ async function handleUpgrade(
     return;
   }
 
-  const token = getCookieValue(request.headers.cookie, SESSION_COOKIE);
-  if (!token || !getAuthByToken(app.db, token)) {
+  const config = app.appConfig;
+  const host = normalizeHost(request.headers.host);
+  const proxyHost = config.proxyHost ? normalizeHost(config.proxyHost) : null;
+
+  let authorized: boolean;
+  if (proxyHost) {
+    // Separate origin: only the proxy host may tunnel, using the per-service proxy cookie.
+    const originHost = normalizeHost(request.headers.origin);
+    const originOk = !originHost || originHost === proxyHost;
+    authorized =
+      originOk &&
+      host === proxyHost &&
+      getProxyAuth(app, request.headers.cookie, parsed.slug) !== null;
+  } else {
+    const token = getCookieValue(request.headers.cookie, SESSION_COOKIE);
+    authorized = Boolean(token && getAuthByToken(app.db, token));
+  }
+  if (!authorized) {
     rejectUpgrade(socket, 401, 'Unauthorized');
     return;
   }
@@ -391,7 +469,7 @@ async function handleUpgrade(
       continue;
     }
     const lower = key.toLowerCase();
-    if (lower === 'host') {
+    if (lower === 'host' || lower === 'x-csrf-token' || lower === 'x-forwarded-for') {
       continue;
     }
     if (lower === 'cookie') {
@@ -459,12 +537,134 @@ async function handleUpgrade(
   upstreamRequest.end();
 }
 
+async function handleProxyAuth(
+  app: FastifyInstance,
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<void> {
+  const config = app.appConfig;
+  const url = new URL(request.raw.url ?? '/', 'http://proxy.invalid');
+  const next = url.searchParams.get('next') ?? '';
+  const ticket = consumeProxyTicket(url.searchParams.get('ticket'));
+
+  reply.header('cache-control', 'no-store');
+  reply.header('x-content-type-options', 'nosniff');
+
+  if (!ticket) {
+    reply.code(401).send({ error: { code: 'INVALID_TICKET', message: 'Ticket is invalid or expired' } });
+    return;
+  }
+
+  const expectedPrefix = `/proxy/${encodeURIComponent(ticket.slug)}/`;
+  if (!next.startsWith(expectedPrefix) || next.startsWith('//')) {
+    reply.code(400).send({ error: { code: 'BAD_NEXT', message: 'Invalid redirect target' } });
+    return;
+  }
+
+  const auth = authFromSessionId(app, ticket.sessionId);
+  if (!auth) {
+    reply.code(401).send({ error: { code: 'UNAUTHENTICATED', message: 'Session is not valid' } });
+    return;
+  }
+
+  const token = issueProxySession(ticket.sessionId, ticket.slug, config.proxySessionTtlMs);
+  reply.setCookie(proxyCookieName(ticket.slug), token, {
+    path: `/proxy/${encodeURIComponent(ticket.slug)}/`,
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: config.cookieSecure,
+    maxAge: Math.floor(config.proxySessionTtlMs / 1000),
+  });
+  reply.redirect(next, 302);
+}
+
 export function registerProxy(app: FastifyInstance): void {
+  const config = app.appConfig;
+  const proxyHost = config.proxyHost ? normalizeHost(config.proxyHost) : null;
+
+  // Issues a one-time ticket and redirects to the isolated proxy origin. Anchors can link
+  // here directly; the proxy origin then exchanges the ticket for its own scoped cookie.
+  app.get<{ Params: { slug: string } }>(
+    '/api/proxy-open/:slug',
+    { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      if (!request.auth) {
+        throw new HttpError(401, 'UNAUTHENTICATED', 'Authentication required');
+      }
+      const { slug } = request.params;
+      const service = getServiceBySlug(app.db, slug);
+      if (!service || !service.enabled || !service.targetUrl) {
+        throw new HttpError(404, 'NOT_FOUND', 'Proxied service not found');
+      }
+
+      const next = `/proxy/${encodeURIComponent(service.slug)}/`;
+      reply.header('cache-control', 'no-store');
+
+      if (!proxyHost) {
+        // Local/dev fallback: path-based proxy on the dashboard origin.
+        return reply.redirect(next, 302);
+      }
+
+      const ticket = createProxyTicket(request.auth.session.id, request.auth.user.id, service.slug);
+      const base = `${config.proxyProtocol}://${config.proxyHost}`;
+      const location = `${base}${PROXY_AUTH_PATH}?ticket=${encodeURIComponent(ticket)}&next=${encodeURIComponent(next)}`;
+      return reply.redirect(location, 302);
+    },
+  );
+
   app.addHook('onRequest', async (request, reply) => {
-    if (!(request.raw.url ?? '').startsWith('/proxy/')) {
+    const path = (request.raw.url ?? '').split('?')[0] ?? '/';
+
+    if (!proxyHost) {
+      if (path.startsWith('/proxy/')) {
+        await handleHttpProxy(app, request, reply);
+      }
+      return;
+    }
+
+    const host = normalizeHost(request.hostname);
+    if (host !== proxyHost) {
+      // Path-based proxy is disabled on the dashboard origin (authGuard already 404s it).
+      return;
+    }
+
+    if (path === PROXY_AUTH_PATH) {
+      // Handled by the explicit route below (onRequest hooks only run for matched routes).
+      return;
+    }
+    if (!path.startsWith('/proxy/')) {
+      // The proxy origin must never expose the dashboard API/SPA: only proxy traffic.
+      reply.code(404).send({
+        error: { code: 'NOT_FOUND', message: `Route ${request.method} ${path} not found` },
+      });
+      return;
+    }
+    const parsed = parseProxyPath(request.raw.url ?? '');
+    if (!parsed) {
+      reply.code(404).send({
+        error: { code: 'NOT_FOUND', message: 'Invalid proxy path' },
+      });
+      return;
+    }
+    if (!getProxyAuth(app, request.raw.headers.cookie, parsed.slug)) {
+      reply.code(401).send({
+        error: { code: 'UNAUTHENTICATED', message: 'Proxy authentication required' },
+      });
       return;
     }
     await handleHttpProxy(app, request, reply);
+  });
+
+  // Explicit route so onRequest hooks run for the ticket exchange on the proxy origin.
+  app.route({
+    method: 'GET',
+    url: PROXY_AUTH_PATH,
+    handler: async (request, reply) => {
+      if (!proxyHost || normalizeHost(request.hostname) !== proxyHost) {
+        return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+      }
+      await handleProxyAuth(app, request, reply);
+    },
   });
 
   // Route exists so Fastify matches the path and runs onRequest before body parsing.

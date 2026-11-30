@@ -11,7 +11,9 @@ import {
 } from './service.js';
 
 export async function authRoutes(app: FastifyInstance): Promise<void> {
-  app.get('/auth/setup-status', async () => ({ needsSetup: isSetupRequired(app.db) }));
+  app.get('/auth/setup-status', async () => ({
+    needsSetup: isSetupRequired(app.db, app.appConfig),
+  }));
 
   app.post(
     '/auth/setup',
@@ -21,6 +23,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (request, reply) => {
+      if (app.appConfig.setupDisabled) {
+        throw new HttpError(403, 'SETUP_DISABLED', 'Account setup is disabled');
+      }
+      if (!isSetupRequired(app.db, app.appConfig)) {
+        throw new HttpError(409, 'SETUP_COMPLETE', 'An account already exists; setup is closed');
+      }
+
       const body = setupRequestSchema.parse(request.body);
       const result = await registerFirstAdmin(
         app.db,

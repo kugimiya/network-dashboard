@@ -176,7 +176,7 @@ export function ServiceDetail() {
             {data.targetUrl ? (
               <a
                 className="button small ghost"
-                href={`/proxy/${data.slug}/`}
+                href={`/api/proxy-open/${data.slug}`}
                 target="_blank"
                 rel="noreferrer"
               >

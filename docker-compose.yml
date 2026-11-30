@@ -1,0 +1,111 @@
+# Production stack: the app plus a Caddy TLS terminator.
+#
+#   cp deploy/compose.env.example .env   # then edit domains / DOCKER_GID
+#   docker compose build
+#   docker compose up -d
+#
+# Both hostnames route to the same container; the app isolates dashboard vs proxy by Host.
+name: network-dashboard
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: network-dashboard:local
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+      # All data (SQLite, encryption key, known_hosts) lives on the app-data volume.
+      DATABASE_PATH: /app/apps/server/data/dashboard.db
+      MIGRATIONS_PATH: /app/apps/server/drizzle
+      WEB_DIST_PATH: /app/apps/web/dist
+      SECRET_KEY_PATH: /app/apps/server/data/secret.key
+      SSH_KNOWN_HOSTS_PATH: /app/apps/server/data/known_hosts
+
+      # Origin isolation: dashboard and proxy MUST be different hostnames.
+      DASHBOARD_HOST: ${DASHBOARD_DOMAIN:?Set DASHBOARD_DOMAIN in .env}
+      PROXY_HOST: ${PROXY_DOMAIN:?Set PROXY_DOMAIN in .env}
+      PROXY_PROTOCOL: https
+
+      # Caddy is the only ingress and sets X-Forwarded-*.
+      TRUST_PROXY: "true"
+      COOKIE_SECURE: "true"
+
+      SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-7}
+      SETUP_DISABLED: ${SETUP_DISABLED:-false}
+      SSH_HOST_KEY_POLICY: ${SSH_HOST_KEY_POLICY:-accept-new}
+    volumes:
+      - app-data:/app/apps/server/data
+      # Local Docker Compose management (root-equivalent). Omit if you only manage
+      # remote machines over SSH.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Compose files/build contexts used by local stacks must exist inside the container
+      # at the same absolute paths. Adjust/extend these bind mounts as needed.
+      - ${STACKS_ROOT:-/srv}:/srv
+    group_add:
+      # Supplementary group that owns /var/run/docker.sock on the host (Linux):
+      #   stat -c '%g' /var/run/docker.sock
+      - "${DOCKER_GID:-999}"
+    extra_hosts:
+      # Lets health checks / proxied services reach services on the Docker host.
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 4s
+      start_period: 25s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "${APP_CPUS:-2}"
+          memory: ${APP_MEMORY:-1g}
+    networks:
+      - internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      DASHBOARD_DOMAIN: ${DASHBOARD_DOMAIN:?Set DASHBOARD_DOMAIN in .env}
+      PROXY_DOMAIN: ${PROXY_DOMAIN:?Set PROXY_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - internal
+
+volumes:
+  app-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  internal:

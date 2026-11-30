@@ -28,7 +28,7 @@ export type SetupStatus = z.infer<typeof setupStatusSchema>;
 export const setupRequestSchema = z
   .object({
     username: usernameSchema,
-    password: z.string().min(8).max(255),
+    password: z.string().min(12).max(255),
   })
   .strict();
 

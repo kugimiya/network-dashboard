@@ -19,6 +19,18 @@ function normalizePath(url: string): string {
   return path.length > 1 ? path.replace(/\/+$/, '') : path;
 }
 
+function normalizeHost(value: string | undefined | null): string {
+  if (!value) {
+    return '';
+  }
+  const withoutScheme = value.split(',')[0]?.trim().replace(/^[a-z]+:\/\//i, '') ?? '';
+  if (withoutScheme.startsWith('[')) {
+    const end = withoutScheme.indexOf(']');
+    return end >= 0 ? withoutScheme.slice(0, end + 1).toLowerCase() : withoutScheme.toLowerCase();
+  }
+  return withoutScheme.split(':')[0]?.toLowerCase() ?? '';
+}
+
 /**
  * Authenticates every /api route (except the public allowlist) from the session cookie and
  * enforces a CSRF token header on mutating requests.
@@ -30,6 +42,19 @@ export async function authGuard(app: FastifyInstance): Promise<void> {
     const path = normalizePath(request.url);
     const isApi = path.startsWith('/api/');
     const isProxy = path.startsWith('/proxy/');
+    const proxyHost = app.appConfig.proxyHost
+      ? normalizeHost(app.appConfig.proxyHost)
+      : null;
+
+    // The isolated proxy origin authenticates with its own scoped cookie (see proxy module).
+    if (proxyHost && normalizeHost(request.hostname) === proxyHost) {
+      return;
+    }
+
+    // With a dedicated proxy host, the path-based proxy must not exist on the dashboard origin.
+    if (proxyHost && isProxy) {
+      throw new HttpError(404, 'NOT_FOUND', 'Proxy is served on a separate host');
+    }
 
     if (!isApi && !isProxy) {
       return;

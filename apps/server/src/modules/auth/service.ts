@@ -43,13 +43,16 @@ export function sessionCookieOptions(config: AppConfig) {
     path: SESSION_COOKIE_PATH,
     httpOnly: true,
     sameSite: 'lax' as const,
-    secure: config.nodeEnv === 'production',
+    secure: config.cookieSecure,
     maxAge: config.sessionTtlDays * 86_400,
   };
 }
 
-/** True while no account exists, i.e. the first-run super-admin still has to register. */
-export function isSetupRequired(db: AppDb): boolean {
+/** True while no account exists and setup has not been administratively disabled. */
+export function isSetupRequired(db: AppDb, config?: AppConfig): boolean {
+  if (config?.setupDisabled) {
+    return false;
+  }
   return countUsers(db) === 0;
 }
 
@@ -86,7 +89,9 @@ export async function registerFirstAdmin(
 ): Promise<LoginResult | null> {
   deleteExpiredSessions(db);
 
-  if (countUsers(db) > 0) {
+  // Strictly single-use: setup is closed as soon as any account exists, and can be
+  // administratively disabled altogether with SETUP_DISABLED=true.
+  if (config.setupDisabled || countUsers(db) > 0) {
     return null;
   }
 
@@ -103,6 +108,13 @@ export async function registerFirstAdmin(
   return openSession(db, config, { id: user.id, username: user.username });
 }
 
+/** Argon2 hash used to equalize timing when a username does not exist. */
+let dummyHash: Promise<string> | null = null;
+function getDummyHash(): Promise<string> {
+  dummyHash ??= argon2.hash(randomBytes(16).toString('hex'), { type: argon2.argon2id });
+  return dummyHash;
+}
+
 export async function loginUser(
   db: AppDb,
   config: AppConfig,
@@ -113,6 +125,8 @@ export async function loginUser(
 
   const user = findUserByUsername(db, username);
   if (!user) {
+    // Verify against a throwaway hash so unknown usernames take as long as known ones.
+    await argon2.verify(await getDummyHash(), password).catch(() => false);
     return null;
   }
 

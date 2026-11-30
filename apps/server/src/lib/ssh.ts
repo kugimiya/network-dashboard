@@ -1,9 +1,6 @@
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { Client } from 'ssh2';
 import type { MachineRow } from '../db/schema.js';
+import { verifyHostKey } from './host-keys.js';
 
 export interface RemoteResult {
   code: number | null;
@@ -56,69 +53,37 @@ export function buildRemoteCommand(
 }
 
 /**
- * The OpenSSH CLI rejects non-ASCII usernames ("remote username contains invalid characters").
- * Windows/macOS accounts with Cyrillic names must go through the library client instead.
+ * Kept for callers/tests: non-ASCII usernames used to require the library client. All
+ * connections now go through ssh2, so host keys can be verified consistently.
  */
 export function needsLibraryClient(username: string): boolean {
   return !/^[A-Za-z0-9._-]+$/.test(username);
 }
 
-function sshEnv(machine: MachineRow, askPassPath?: string): NodeJS.ProcessEnv {
-  if (machine.authType !== 'password' || !askPassPath) {
-    return process.env;
-  }
-  return {
-    ...process.env,
-    // Force ssh to read the password from the helper instead of a tty.
-    SSH_ASKPASS: askPassPath,
-    SSH_ASKPASS_REQUIRE: 'force',
-    DISPLAY: process.env.DISPLAY ?? ':0',
-  };
-}
-
-function buildSshArgs(
+/**
+ * Runs a command on a remote machine through an SSH2 connection, streaming output.
+ * Uses the stored private key or password and verifies the host key. Resolves, never rejects.
+ * Credentials never touch disk (no temporary key/askpass files).
+ */
+export function runRemote(
   machine: MachineRow,
-  remoteCommand: string,
-  keyPath: string | undefined,
-  timeoutMs: number,
-): string[] {
-  const args = [
-    '-T',
-    '-p',
-    String(machine.sshPort),
-    '-o',
-    'StrictHostKeyChecking=accept-new',
-    '-o',
-    'LogLevel=ERROR',
-    '-o',
-    `ConnectTimeout=${Math.min(30, Math.max(5, Math.ceil(timeoutMs / 1000)))}`,
-  ];
-
-  if (machine.authType === 'key' && keyPath) {
-    args.push('-i', keyPath, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes');
-  } else {
-    args.push(
-      '-o',
-      'BatchMode=no',
-      '-o',
-      'PubkeyAuthentication=no',
-      '-o',
-      'PreferredAuthentications=password,keyboard-interactive',
-      '-o',
-      'NumberOfPasswordPrompts=1',
-    );
-  }
-
-  args.push(`${machine.username}@${machine.localIp}`, remoteCommand);
-  return args;
-}
-
-/** Library-based transport for usernames the OpenSSH CLI refuses (e.g. Cyrillic). */
-function runRemoteLibrary(
-  machine: MachineRow,
-  remoteCommand: string,
+  workdir: string,
+  command: string,
+  args: string[],
   options: RemoteRunOptions,
 ): Promise<RemoteResult> {
+  const remoteCommand = buildRemoteCommand(machine.os, workdir, command, args);
+  const hasKey = machine.authType === 'key' && Boolean(machine.privateKey);
+  const hasPassword = machine.authType === 'password' && Boolean(machine.password);
+  if (!hasKey && !hasPassword) {
+    return Promise.resolve({
+      code: null,
+      stdout: '',
+      stderr: '',
+      error: `Machine "${machine.name}" has no stored SSH credentials`,
+    });
+  }
+
   return new Promise((resolve) => {
     const client = new Client();
     let stdout = '';
@@ -143,6 +108,10 @@ function runRemoteLibrary(
         error: `SSH command timed out after ${options.timeoutMs}ms`,
       });
     }, options.timeoutMs);
+
+    client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finishAuth) => {
+      finishAuth(prompts.map(() => machine.password ?? ''));
+    });
 
     client.on('ready', () => {
       client.exec(remoteCommand, (error, stream) => {
@@ -180,8 +149,10 @@ function runRemoteLibrary(
           machine.authType === 'password' ? (machine.password ?? undefined) : undefined,
         privateKey:
           machine.authType === 'key' ? (machine.privateKey ?? undefined) : undefined,
+        tryKeyboard: machine.authType === 'password',
+        hostVerifier: (key: Buffer) => verifyHostKey(machine.localIp, machine.sshPort, key),
         readyTimeout: Math.min(options.timeoutMs, 15_000),
-        keepaliveInterval: 0,
+        keepaliveInterval: 10_000,
       });
     } catch (error) {
       finish({
@@ -191,127 +162,5 @@ function runRemoteLibrary(
         error: error instanceof Error ? error.message : String(error),
       });
     }
-  });
-}
-
-/**
- * Runs a command on a remote machine through the system OpenSSH client, streaming output.
- * Uses the stored private key or password (via an SSH_ASKPASS helper). Resolves, never rejects.
- */
-export function runRemote(
-  machine: MachineRow,
-  workdir: string,
-  command: string,
-  args: string[],
-  options: RemoteRunOptions,
-): Promise<RemoteResult> {
-  const remoteCommand = buildRemoteCommand(machine.os, workdir, command, args);
-
-  if (needsLibraryClient(machine.username)) {
-    return runRemoteLibrary(machine, remoteCommand, options);
-  }
-
-  const hasKey = machine.authType === 'key' && Boolean(machine.privateKey);
-  const hasPassword = machine.authType === 'password' && Boolean(machine.password);
-  if (!hasKey && !hasPassword) {
-    return Promise.resolve({
-      code: null,
-      stdout: '',
-      stderr: '',
-      error: `Machine "${machine.name}" has no stored SSH credentials`,
-    });
-  }
-
-  let tempDir: string;
-  try {
-    tempDir = mkdtempSync(join(tmpdir(), 'nd-ssh-'));
-  } catch (error) {
-    return Promise.resolve({
-      code: null,
-      stdout: '',
-      stderr: '',
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-
-  let keyPath: string | undefined;
-  let askPassPath: string | undefined;
-
-  try {
-    if (hasKey) {
-      keyPath = join(tempDir, 'id_key');
-      writeFileSync(keyPath, `${machine.privateKey ?? ''}\n`, { mode: 0o600 });
-    } else if (hasPassword) {
-      askPassPath = join(tempDir, 'askpass.sh');
-      const password = machine.password ?? '';
-      const script = `#!/bin/sh\nprintf '%s\\n' '${password.replace(/'/g, `'\\''`)}'\n`;
-      writeFileSync(askPassPath, script, { mode: 0o700 });
-    }
-  } catch (error) {
-    rmSync(tempDir, { recursive: true, force: true });
-    return Promise.resolve({
-      code: null,
-      stdout: '',
-      stderr: '',
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-
-  const sshArgs = buildSshArgs(machine, remoteCommand, keyPath, options.timeoutMs);
-
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-
-    const child = spawn('ssh', sshArgs, {
-      env: sshEnv(machine, askPassPath),
-      stdio: [options.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-    });
-
-    if (options.stdin !== undefined && child.stdin) {
-      child.stdin.end(options.stdin);
-    }
-
-    const finish = (result: RemoteResult): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      rmSync(tempDir, { recursive: true, force: true });
-      resolve(result);
-    };
-
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // already gone
-      }
-      finish({
-        code: null,
-        stdout,
-        stderr,
-        error: `SSH command timed out after ${options.timeoutMs}ms`,
-      });
-    }, options.timeoutMs);
-
-    child.stdout?.on('data', (data: Buffer) => {
-      const chunk = data.toString();
-      stdout += chunk;
-      options.onStdout?.(chunk);
-    });
-    child.stderr?.on('data', (data: Buffer) => {
-      const chunk = data.toString();
-      stderr += chunk;
-      options.onStderr?.(chunk);
-    });
-    child.on('error', (error) => {
-      finish({ code: null, stdout, stderr, error: error.message });
-    });
-    child.on('exit', (code) => {
-      finish({ code, stdout, stderr });
-    });
   });
 }

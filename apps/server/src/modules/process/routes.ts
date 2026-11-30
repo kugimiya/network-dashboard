@@ -79,7 +79,9 @@ export async function processRoutes(app: FastifyInstance): Promise<void> {
     return app.processManager.getRuntime(id);
   });
 
-  app.get('/services/:id/docker-logs/stream', async (request, reply) => {
+  app.get('/services/:id/docker-logs/stream', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const service = requireService(app, id);
 
@@ -195,7 +197,9 @@ export async function processRoutes(app: FastifyInstance): Promise<void> {
     }, DOCKER_LOG_STREAM_LIFETIME_MS);
   });
 
-  app.get('/events', async (request, reply) => {
+  app.get('/events', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
     reply.hijack();
 
     const raw = reply.raw;

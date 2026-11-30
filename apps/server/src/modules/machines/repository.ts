@@ -3,6 +3,17 @@ import type { MachineDto, MachineInput } from '@nd/shared';
 import { asc, eq } from 'drizzle-orm';
 import type { AppDb } from '../../db/client.js';
 import { composeStacks, machines, services, type MachineRow } from '../../db/schema.js';
+import { decryptSecret, encryptSecret, isEncrypted } from '../../lib/secrets.js';
+
+/** Rows are stored with encrypted secrets; decrypt only for internal use (never serialized). */
+function decryptRow(row: MachineRow): MachineRow {
+  return {
+    ...row,
+    password: decryptSecret(row.password),
+    privateKey: decryptSecret(row.privateKey),
+    sudoPassword: decryptSecret(row.sudoPassword),
+  };
+}
 
 function toDto(row: MachineRow): MachineDto {
   return {
@@ -41,7 +52,8 @@ export function getMachineByName(db: AppDb, name: string): MachineDto | undefine
 
 /** Internal only: includes SSH secrets so updates can preserve them. Never send to clients. */
 export function getMachineRowById(db: AppDb, id: string): MachineRow | undefined {
-  return db.select().from(machines).where(eq(machines.id, id)).get();
+  const row = db.select().from(machines).where(eq(machines.id, id)).get();
+  return row ? decryptRow(row) : undefined;
 }
 
 export function createMachine(db: AppDb, input: MachineInput): MachineDto {
@@ -52,8 +64,9 @@ export function createMachine(db: AppDb, input: MachineInput): MachineDto {
     .values({
       id,
       ...input,
-      password: input.authType === 'password' ? input.password : null,
-      privateKey: input.authType === 'key' ? input.privateKey : null,
+      password: input.authType === 'password' ? encryptSecret(input.password) : null,
+      privateKey: input.authType === 'key' ? encryptSecret(input.privateKey) : null,
+      sudoPassword: encryptSecret(input.sudoPassword),
       createdAt: now,
       updatedAt: now,
     })
@@ -66,8 +79,9 @@ export function updateMachine(db: AppDb, current: MachineDto, input: MachineInpu
   db.update(machines)
     .set({
       ...input,
-      password: input.authType === 'password' ? input.password : null,
-      privateKey: input.authType === 'key' ? input.privateKey : null,
+      password: input.authType === 'password' ? encryptSecret(input.password) : null,
+      privateKey: input.authType === 'key' ? encryptSecret(input.privateKey) : null,
+      sudoPassword: encryptSecret(input.sudoPassword),
       updatedAt: new Date(),
     })
     .where(eq(machines.id, current.id))
@@ -92,4 +106,28 @@ export function countMachineReferences(db: AppDb, machineId: string): number {
 
 export function deleteMachine(db: AppDb, id: string): boolean {
   return db.delete(machines).where(eq(machines.id, id)).run().changes > 0;
+}
+
+/**
+ * One-time upgrade of rows written before encryption was introduced. Plaintext values are
+ * re-encrypted in place so an existing database stops leaking secrets after the next boot.
+ */
+export function migratePlaintextSecrets(db: AppDb): void {
+  const rows = db.select().from(machines).all();
+  for (const row of rows) {
+    const needsPassword = row.password !== null && !isEncrypted(row.password);
+    const needsKey = row.privateKey !== null && !isEncrypted(row.privateKey);
+    const needsSudo = row.sudoPassword !== null && !isEncrypted(row.sudoPassword);
+    if (!needsPassword && !needsKey && !needsSudo) {
+      continue;
+    }
+    db.update(machines)
+      .set({
+        password: needsPassword ? encryptSecret(row.password) : row.password,
+        privateKey: needsKey ? encryptSecret(row.privateKey) : row.privateKey,
+        sudoPassword: needsSudo ? encryptSecret(row.sudoPassword) : row.sudoPassword,
+      })
+      .where(eq(machines.id, row.id))
+      .run();
+  }
 }

@@ -13,12 +13,9 @@ export async function restartMachine(machine: MachineRow): Promise<MachineAction
   const workdir = isWindows ? 'C:\\' : '/';
   const command = isWindows ? 'shutdown' : 'sudo';
 
-  // Prefer the dedicated sudo password; fall back to the SSH password for password auth.
-  const sudoPassword = isWindows
-    ? undefined
-    : (machine.sudoPassword ??
-      (machine.authType === 'password' ? machine.password : null) ??
-      undefined);
+  // Use only the dedicated sudo password. Reusing the SSH password would widen the blast
+  // radius of a leaked login credential; without it, rely on passwordless sudo (`-n`).
+  const sudoPassword = isWindows ? undefined : (machine.sudoPassword ?? undefined);
   const args = isWindows
     ? ['/r', '/t', '0', '/f']
     : sudoPassword
