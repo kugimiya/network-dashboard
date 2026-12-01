@@ -287,6 +287,10 @@ export function ServiceForm({ mode }: { mode: 'create' | 'edit' }) {
                   </option>
                 ))}
               </select>
+              <span className="muted field-hint">
+                Start and stop run on this machine over SSH. Unassigned commands run on the
+                dashboard host.
+              </span>
             </label>
           </>
         ) : (

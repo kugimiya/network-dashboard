@@ -2,7 +2,7 @@ import type { AddressInfo } from 'node:net';
 import { Server, utils } from 'ssh2';
 import { describe, expect, it } from 'vitest';
 import type { MachineRow } from '../db/schema.js';
-import { buildRemoteCommand, needsLibraryClient, runRemote, shellQuote } from './ssh.js';
+import { buildRemoteCommand, buildRemoteShell, needsLibraryClient, runRemote, shellQuote } from './ssh.js';
 
 describe('remote command building', () => {
   it('quotes POSIX workdirs and arguments', () => {
@@ -43,6 +43,22 @@ describe('remote command building', () => {
     expect(needsLibraryClient('deploy.user-1')).toBe(false);
     expect(needsLibraryClient('Вероника')).toBe(true);
     expect(needsLibraryClient('user name')).toBe(true);
+  });
+
+  it('passes a Windows command script through PowerShell unchanged', () => {
+    const script =
+      "schtasks /End /TN Strata; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'strata' }";
+    const command = buildRemoteShell('windows', 'C:\\strata', script);
+    expect(command.startsWith('powershell -NoProfile -NonInteractive -EncodedCommand ')).toBe(true);
+    const body = Buffer.from(command.split(' ').at(-1)!, 'base64').toString('utf16le');
+    expect(body).toContain("Set-Location -LiteralPath 'C:\\strata'");
+    expect(body).toContain(script);
+  });
+
+  it('runs a POSIX command script after cd without re-quoting it', () => {
+    expect(buildRemoteShell('linux', '/srv/my stack', `node -e "process.exit(0)"`)).toBe(
+      `cd '/srv/my stack' && node -e "process.exit(0)"`,
+    );
   });
 
   it('doubles single quotes in PowerShell literals', () => {

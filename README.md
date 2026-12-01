@@ -130,8 +130,9 @@ optional `composeService`). `targetUrl` is the upstream used by the proxy.
 - Compose lifecycle commands run on the stack's machine over SSH using the stored
   credentials (system `ssh` client; key or password via `SSH_ASKPASS`). The dashboard host
   needs OpenSSH but not Docker when stacks are assigned to a machine.
-- Command services are still executed on the dashboard host (their `machineId` is metadata
-  for now).
+- Command services with a machine run their start and stop scripts on that host over SSH
+  (PowerShell on Windows, the login shell on Linux/macOS). Unassigned commands still run on
+  the dashboard host.
 
 > The SSH password/private key and sudo password are stored in plaintext in SQLite (as
 > requested). Protect the database file and prefer key auth; do not expose the dashboard to
@@ -140,9 +141,11 @@ optional `composeService`). `targetUrl` is the upstream used by the proxy.
 **Phase 3 — process manager + live status**
 
 - In-memory runtime registry per service (`stopped | starting | running | stopping | error`)
-- `command` services run in their own process group (`shell: true, detached: true`), so stop
-  signals the whole tree (`SIGTERM`, then `SIGKILL` after a 5s grace period). An optional
-  `stopCommand` runs first; otherwise the process group is signalled.
+- Local `command` services run in their own process group (`shell: true, detached: true`), so
+  stop signals the whole tree (`SIGTERM`, then `SIGKILL` after a 5s grace period). An optional
+  `stopCommand` runs first; otherwise the process group is signalled. Commands assigned to a
+  machine run over SSH instead: a start script that exits 0 while a stop command is set stays
+  `running` (the script launched the real process), and stop runs `stopCommand` on that host.
 - Compose actions operate on the **whole stack file** (all services in that compose file):
   `up -d`, `stop` (not `down` — volumes/networks are kept) and `restart`. Commands run
   locally or over SSH when the stack belongs to a machine.

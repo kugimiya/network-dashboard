@@ -1,5 +1,6 @@
 {
   "name": "network-dashboard",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.15.1",

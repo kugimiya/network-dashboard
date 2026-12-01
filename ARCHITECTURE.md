@@ -159,8 +159,10 @@ type Runtime = {
 };
 ```
 
-- **Command kind:** `execa(startCommand, { cwd: workdir, shell: true, detached: true })` so the
-  whole process group can be signalled. Stop = `SIGTERM` to `-pid`, `SIGKILL` after timeout.
+- **Command kind:** locally, `spawn(startCommand, { cwd: workdir, shell: true, detached: true })`
+  so the whole process group can be signalled. Stop = optional `stopCommand`, then `SIGTERM`
+  to `-pid`, `SIGKILL` after timeout. When the service has a machine, the same scripts run
+  over SSH on that host (PowerShell `-EncodedCommand` on Windows) instead of on the dashboard.
   stdout/stderr piped into the ring buffer and SSE.
 - **Compose kind:** `docker compose -f <composeFile> up -d` / `stop` / `restart` acts on the
   whole stack file (use `stop`, not `down`, to keep volumes/networks). When the stack has a

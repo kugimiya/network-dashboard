@@ -11,12 +11,21 @@ import type {
 } from '@nd/shared';
 import type { MachineRow } from '../../db/schema.js';
 import { HttpError } from '../../lib/errors.js';
-import { runRemote, type RemoteResult } from '../../lib/ssh.js';
+import {
+  openRemoteScript,
+  runRemote,
+  runRemoteScript,
+  type RemoteIoOptions,
+  type RemoteResult,
+  type RemoteRunOptions,
+  type RemoteSession,
+} from '../../lib/ssh.js';
 import type { ProcessEvents } from './events.js';
 import { RingBuffer } from './ring-buffer.js';
 
 const STOP_GRACE_MS = 5_000;
 const SHELL_TIMEOUT_MS = 15_000;
+const REMOTE_SHELL_TIMEOUT_MS = 60_000;
 const DOCKER_TIMEOUT_MS = 120_000;
 
 export type HealthScope = 'intranet' | 'internet';
@@ -34,6 +43,8 @@ interface RuntimeState {
   status: ServiceStatus;
   pid: number | null;
   child: ChildProcess | null;
+  /** SSH session for a command service running on a machine. */
+  remote: RemoteSession | null;
   startedAt: Date | null;
   stoppedAt: Date | null;
   lastExitCode: number | null;
@@ -225,24 +236,42 @@ export function composeServiceStates(output: string): Map<string, boolean> {
 }
 
 /**
- * Owns service lifecycles in memory. Commands are spawned in their own process group so the
- * whole tree can be signalled; compose actions shell out to the Docker CLI.
+ * Owns service lifecycles in memory. Local commands are spawned in their own process group so
+ * the whole tree can be signalled; commands assigned to a machine run over SSH. Compose actions
+ * shell out to the Docker CLI.
  */
 export interface ProcessManagerDeps {
-  /** Resolves the machine (with SSH secrets) that a compose stack lives on. */
+  /** Resolves the machine (with SSH secrets) that a service or compose stack lives on. */
   getMachine?: (id: string) => MachineRow | undefined;
   /** Used to refresh sibling services that share a compose stack. */
   listServices?: () => ServiceDto[];
+  openRemoteScript?: (
+    machine: MachineRow,
+    workdir: string,
+    script: string,
+    options?: RemoteIoOptions,
+  ) => RemoteSession;
+  runRemoteScript?: (
+    machine: MachineRow,
+    workdir: string,
+    script: string,
+    options: RemoteRunOptions,
+  ) => Promise<RemoteResult>;
 }
 
 export class ProcessManager {
   private readonly runtimes = new Map<string, RuntimeState>();
+  private readonly openRemoteScript: NonNullable<ProcessManagerDeps['openRemoteScript']>;
+  private readonly runRemoteScript: NonNullable<ProcessManagerDeps['runRemoteScript']>;
 
   constructor(
     private readonly events: ProcessEvents,
     private readonly logBufferLines: number,
     private readonly deps: ProcessManagerDeps = {},
-  ) {}
+  ) {
+    this.openRemoteScript = deps.openRemoteScript ?? openRemoteScript;
+    this.runRemoteScript = deps.runRemoteScript ?? runRemoteScript;
+  }
 
   subscribe(listener: (event: ProcessEvent) => void): () => void {
     return this.events.subscribe(listener);
@@ -417,6 +446,7 @@ export class ProcessManager {
     if (!runtime) {
       return;
     }
+    this.discardRemote(runtime);
     this.killGroup(runtime, 'SIGTERM');
     this.detachStreams(runtime);
     runtime.child = null;
@@ -430,6 +460,7 @@ export class ProcessManager {
    */
   shutdown(): void {
     for (const runtime of this.runtimes.values()) {
+      this.discardRemote(runtime);
       this.killGroup(runtime, 'SIGTERM');
       this.detachStreams(runtime);
       runtime.child = null;
@@ -446,6 +477,7 @@ export class ProcessManager {
         status: 'stopped',
         pid: null,
         child: null,
+        remote: null,
         startedAt: null,
         stoppedAt: null,
         lastExitCode: null,
@@ -554,6 +586,12 @@ export class ProcessManager {
       throw new Error('startCommand is missing');
     }
 
+    const machine = this.commandMachine(service);
+    if (machine) {
+      this.startRemoteCommand(service, runtime, machine, command);
+      return;
+    }
+
     this.appendLog(runtime, 'system', `$ ${command}`);
     const child = spawn(command, {
       cwd: service.workdir,
@@ -580,6 +618,128 @@ export class ProcessManager {
       lastExitCode: null,
       message: null,
     });
+  }
+
+  /**
+   * Command services assigned to a machine run there over SSH, not on the dashboard host.
+   * A Windows path such as `C:\strata` does not exist locally, and spawning it fails with
+   * `spawn /bin/sh ENOENT` because the missing cwd is reported against the shell.
+   */
+  private startRemoteCommand(
+    service: ServiceDto,
+    runtime: RuntimeState,
+    machine: MachineRow,
+    command: string,
+  ): void {
+    const label = `${machine.username}@${machine.localIp}`;
+    this.appendLog(runtime, 'system', `$ ${command}  (on ${label})`);
+
+    const session = this.openRemoteScript(machine, service.workdir, command, {
+      onStdout: (chunk) => this.appendLog(runtime, 'stdout', chunk),
+      onStderr: (chunk) => this.appendLog(runtime, 'stderr', chunk),
+    });
+    runtime.remote = session;
+    void session.done.then((result) => {
+      if (runtime.remote !== session) {
+        return;
+      }
+      runtime.remote = null;
+      this.finishRemoteStart(service, runtime, result);
+    });
+
+    if (runtime.stopRequested || runtime.status === 'stopping' || runtime.status === 'stopped') {
+      this.discardRemote(runtime);
+      return;
+    }
+
+    this.setState(runtime, {
+      status: 'running',
+      startedAt: new Date(),
+      stoppedAt: null,
+      lastExitCode: null,
+      message: null,
+    });
+  }
+
+  /**
+   * A start script that exits 0 while a stop command exists is a launcher: the real process
+   * was handed off (scheduled task, `start`, a child outside the SSH job) and stop owns teardown.
+   * Without a stop command, exit 0 means the process itself is gone.
+   */
+  private finishRemoteStart(service: ServiceDto, runtime: RuntimeState, result: RemoteResult): void {
+    if (runtime.stopRequested || runtime.status === 'stopping' || runtime.status === 'stopped') {
+      return;
+    }
+    if (runtime.status !== 'running' && runtime.status !== 'starting') {
+      return;
+    }
+    if (result.error) {
+      this.fail(runtime, new Error(result.error));
+      return;
+    }
+
+    const code = result.code;
+    if (code === 0 && service.stopCommand) {
+      this.appendLog(
+        runtime,
+        'system',
+        'Start command exited 0. Service stays running until stop.',
+      );
+      return;
+    }
+
+    const message =
+      code === null ? 'Remote command ended without an exit code' : `Process exited with code ${code}`;
+    this.appendLog(runtime, 'system', message);
+    this.setState(runtime, {
+      status: code === 0 ? 'stopped' : 'error',
+      stoppedAt: new Date(),
+      lastExitCode: code,
+      message,
+    });
+  }
+
+  private discardRemote(runtime: RuntimeState): void {
+    const session = runtime.remote;
+    if (!session) {
+      return;
+    }
+    runtime.remote = null;
+    session.close();
+  }
+
+  /** Machine for a command service. Undefined when the command runs on the dashboard host. */
+  private commandMachine(service: ServiceDto): MachineRow | undefined {
+    if (service.kind !== 'command' || !service.machineId) {
+      return undefined;
+    }
+    const machine = this.deps.getMachine?.(service.machineId);
+    if (!machine) {
+      throw new Error(`Machine ${service.machineId} was not found`);
+    }
+    return machine;
+  }
+
+  private async execRemoteScript(
+    runtime: RuntimeState,
+    machine: MachineRow,
+    workdir: string,
+    script: string,
+  ): Promise<void> {
+    const label = `${machine.username}@${machine.localIp}`;
+    this.appendLog(runtime, 'system', `$ ${script}  (on ${label})`);
+    const result = await this.runRemoteScript(machine, workdir, script, {
+      timeoutMs: REMOTE_SHELL_TIMEOUT_MS,
+      onStdout: (chunk) => this.appendLog(runtime, 'stdout', chunk),
+      onStderr: (chunk) => this.appendLog(runtime, 'stderr', chunk),
+    });
+    if (result.error) {
+      throw new Error(result.error);
+    }
+    if (result.code !== 0) {
+      const detail = result.stderr.trim() || `exited with code ${result.code}`;
+      throw new Error(`Command failed: ${detail}`);
+    }
   }
 
   private handleExit(runtime: RuntimeState, code: number | null, signal: NodeJS.Signals | null): void {
@@ -801,6 +961,18 @@ export class ProcessManager {
       const result = await this.execCompose(service, runtime, ['stop']);
       this.requireComposeSuccess(result, 'docker compose stop');
       await this.refreshComposeStack(service, runtime, { fallbackRunning: false });
+      return;
+    }
+
+    const machine = this.commandMachine(service);
+    if (machine) {
+      try {
+        if (service.stopCommand) {
+          await this.execRemoteScript(runtime, machine, service.workdir, service.stopCommand);
+        }
+      } finally {
+        this.discardRemote(runtime);
+      }
       return;
     }
 

@@ -10,12 +10,22 @@ export interface RemoteResult {
   error?: string;
 }
 
-export interface RemoteRunOptions {
-  timeoutMs: number;
+export interface RemoteIoOptions {
   /** Optional stdin payload (e.g. a password for `sudo -S`). */
   stdin?: string;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
+}
+
+export interface RemoteRunOptions extends RemoteIoOptions {
+  timeoutMs: number;
+}
+
+/** A remote command that may outlive the caller (a service process kept open over SSH). */
+export interface RemoteSession {
+  done: Promise<RemoteResult>;
+  /** Ends the SSH session. Safe to call more than once. */
+  close: () => void;
 }
 
 /** Single-quote a value for POSIX shells (compose workdirs/files may contain spaces). */
@@ -53,6 +63,19 @@ export function buildRemoteCommand(
 }
 
 /**
+ * Runs an admin-authored shell script on the remote host. Windows gets the script as a
+ * PowerShell body (so pipelines and `.cmd` launchers both work under cmd.exe or PowerShell
+ * SSH shells). POSIX hosts run it after `cd` in the login shell.
+ */
+export function buildRemoteShell(os: string, workdir: string, script: string): string {
+  if (os === 'windows') {
+    const body = [`Set-Location -LiteralPath ${powerShellQuote(workdir)}`, script].join('\n');
+    return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(body)}`;
+  }
+  return `cd ${shellQuote(workdir)} && ${script}`;
+}
+
+/**
  * Kept for callers/tests: non-ASCII usernames used to require the library client. All
  * connections now go through ssh2, so host keys can be verified consistently.
  */
@@ -73,41 +96,84 @@ export function runRemote(
   options: RemoteRunOptions,
 ): Promise<RemoteResult> {
   const remoteCommand = buildRemoteCommand(machine.os, workdir, command, args);
+  return connectRemote(machine, remoteCommand, options).done;
+}
+
+/** Runs a shell script to completion. The timeout covers connect plus the whole script. */
+export function runRemoteScript(
+  machine: MachineRow,
+  workdir: string,
+  script: string,
+  options: RemoteRunOptions,
+): Promise<RemoteResult> {
+  return connectRemote(machine, buildRemoteShell(machine.os, workdir, script), options).done;
+}
+
+/**
+ * Starts a shell script and leaves the session open until it exits or `close()` is called.
+ * Used for command services, which may be long-running servers or launchers that return.
+ */
+export function openRemoteScript(
+  machine: MachineRow,
+  workdir: string,
+  script: string,
+  options: RemoteIoOptions = {},
+): RemoteSession {
+  return connectRemote(machine, buildRemoteShell(machine.os, workdir, script), options);
+}
+
+function connectRemote(
+  machine: MachineRow,
+  remoteCommand: string,
+  options: RemoteIoOptions & { timeoutMs?: number },
+): RemoteSession {
   const hasKey = machine.authType === 'key' && Boolean(machine.privateKey);
   const hasPassword = machine.authType === 'password' && Boolean(machine.password);
   if (!hasKey && !hasPassword) {
-    return Promise.resolve({
-      code: null,
-      stdout: '',
-      stderr: '',
-      error: `Machine "${machine.name}" has no stored SSH credentials`,
-    });
+    return {
+      done: Promise.resolve({
+        code: null,
+        stdout: '',
+        stderr: '',
+        error: `Machine "${machine.name}" has no stored SSH credentials`,
+      }),
+      close: () => {},
+    };
   }
 
-  return new Promise((resolve) => {
+  let close = (): void => {};
+  const done = new Promise<RemoteResult>((resolve) => {
     const client = new Client();
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timer: NodeJS.Timeout | undefined;
 
     const finish = (result: RemoteResult): void => {
       if (settled) {
         return;
       }
       settled = true;
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+      }
       client.end();
       resolve(result);
     };
 
-    const timer = setTimeout(() => {
-      finish({
-        code: null,
-        stdout,
-        stderr,
-        error: `SSH command timed out after ${options.timeoutMs}ms`,
-      });
-    }, options.timeoutMs);
+    close = () => finish({ code: null, stdout, stderr });
+
+    if (options.timeoutMs !== undefined) {
+      const timeoutMs = options.timeoutMs;
+      timer = setTimeout(() => {
+        finish({
+          code: null,
+          stdout,
+          stderr,
+          error: `SSH command timed out after ${timeoutMs}ms`,
+        });
+      }, timeoutMs);
+    }
 
     client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finishAuth) => {
       finishAuth(prompts.map(() => machine.password ?? ''));
@@ -151,7 +217,7 @@ export function runRemote(
           machine.authType === 'key' ? (machine.privateKey ?? undefined) : undefined,
         tryKeyboard: machine.authType === 'password',
         hostVerifier: (key: Buffer) => verifyHostKey(machine.localIp, machine.sshPort, key),
-        readyTimeout: Math.min(options.timeoutMs, 15_000),
+        readyTimeout: Math.min(options.timeoutMs ?? 15_000, 15_000),
         keepaliveInterval: 10_000,
       });
     } catch (error) {
@@ -163,4 +229,6 @@ export function runRemote(
       });
     }
   });
+
+  return { done, close: () => close() };
 }
