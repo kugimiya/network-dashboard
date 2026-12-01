@@ -57,11 +57,12 @@ describe('remote command building', () => {
     expect(body).toContain('2>&1 | ForEach-Object { $_.ToString() }');
   });
 
-  it('runs a Windows batch launcher through cmd with stdin closed and stderr merged', () => {
+  it('starts a Windows batch launcher outside the SSH job', () => {
     const command = buildRemoteShell('windows', 'C:\\strata', 'C:\\strata\\start_strata.cmd');
     const body = Buffer.from(command.split(' ').at(-1)!, 'base64').toString('utf16le');
-    expect(body).toContain('cmd.exe /d /s /c');
-    expect(body).toContain('"C:\\strata\\start_strata.cmd" < nul 2>&1');
+    expect(body).toContain('Invoke-CimMethod -ClassName Win32_Process -MethodName Create');
+    expect(body).toContain(`'cmd.exe /d /s /c "C:\\strata\\start_strata.cmd"'`);
+    expect(body).toContain("CurrentDirectory = 'C:\\strata'");
   });
 
   it('runs a POSIX command script after cd without re-quoting it', () => {

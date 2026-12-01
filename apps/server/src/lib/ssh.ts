@@ -73,10 +73,10 @@ function isBatchLauncher(script: string): boolean {
 }
 
 /**
- * PowerShell turns a native command's stderr into CLIXML error records (`#< CLIXML`)
- * and can deadlock the child while it does so. Batch files are handed to cmd with
- * stderr already merged and stdin from NUL. Other scripts stringify error records
- * onto the success stream so SSH never sees the CLIXML wrapper.
+ * PowerShell turns a native command's stderr into CLIXML error records (`#< CLIXML`).
+ * A `.cmd` launcher is started through WMI so it is not part of the SSH job: Windows
+ * OpenSSH kills every process in that job when the launcher returns, which takes the
+ * service down with the session. Other scripts stringify error records onto stdout.
  */
 function buildWindowsShell(workdir: string, script: string): string {
   const lines = [
@@ -86,7 +86,12 @@ function buildWindowsShell(workdir: string, script: string): string {
   ];
   const trimmed = script.trim();
   if (isBatchLauncher(trimmed)) {
-    lines.push(`& cmd.exe /d /s /c ${powerShellQuote(`"${trimmed}" < nul 2>&1`)}`);
+    const commandLine = `cmd.exe /d /s /c "${trimmed}"`;
+    lines.push(
+      `$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ${powerShellQuote(commandLine)}; CurrentDirectory = ${powerShellQuote(workdir)} }`,
+      'if ($null -eq $created -or $created.ReturnValue -ne 0) { Write-Output "Failed to start process: $($created.ReturnValue)"; exit 1 }',
+      'Write-Output "Started process $($created.ProcessId)"',
+    );
   } else {
     lines.push('& {', script, '} 2>&1 | ForEach-Object { $_.ToString() }');
   }
