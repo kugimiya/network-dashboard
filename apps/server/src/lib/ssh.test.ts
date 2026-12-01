@@ -52,7 +52,16 @@ describe('remote command building', () => {
     expect(command.startsWith('powershell -NoProfile -NonInteractive -EncodedCommand ')).toBe(true);
     const body = Buffer.from(command.split(' ').at(-1)!, 'base64').toString('utf16le');
     expect(body).toContain("Set-Location -LiteralPath 'C:\\strata'");
+    expect(body).toContain("$ProgressPreference = 'SilentlyContinue'");
     expect(body).toContain(script);
+    expect(body).toContain('2>&1 | ForEach-Object { $_.ToString() }');
+  });
+
+  it('runs a Windows batch launcher through cmd with stdin closed and stderr merged', () => {
+    const command = buildRemoteShell('windows', 'C:\\strata', 'C:\\strata\\start_strata.cmd');
+    const body = Buffer.from(command.split(' ').at(-1)!, 'base64').toString('utf16le');
+    expect(body).toContain('cmd.exe /d /s /c');
+    expect(body).toContain('"C:\\strata\\start_strata.cmd" < nul 2>&1');
   });
 
   it('runs a POSIX command script after cd without re-quoting it', () => {

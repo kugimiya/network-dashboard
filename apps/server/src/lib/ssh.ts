@@ -67,10 +67,35 @@ export function buildRemoteCommand(
  * PowerShell body (so pipelines and `.cmd` launchers both work under cmd.exe or PowerShell
  * SSH shells). POSIX hosts run it after `cd` in the login shell.
  */
+/** A single .cmd/.bat path, as opposed to a PowerShell pipeline. */
+function isBatchLauncher(script: string): boolean {
+  return /^[A-Za-z]:\\[^\r\n|&<>"]+\.(cmd|bat)$/i.test(script.trim());
+}
+
+/**
+ * PowerShell turns a native command's stderr into CLIXML error records (`#< CLIXML`)
+ * and can deadlock the child while it does so. Batch files are handed to cmd with
+ * stderr already merged and stdin from NUL. Other scripts stringify error records
+ * onto the success stream so SSH never sees the CLIXML wrapper.
+ */
+function buildWindowsShell(workdir: string, script: string): string {
+  const lines = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    "$ErrorActionPreference = 'Continue'",
+    `Set-Location -LiteralPath ${powerShellQuote(workdir)}`,
+  ];
+  const trimmed = script.trim();
+  if (isBatchLauncher(trimmed)) {
+    lines.push(`& cmd.exe /d /s /c ${powerShellQuote(`"${trimmed}" < nul 2>&1`)}`);
+  } else {
+    lines.push('& {', script, '} 2>&1 | ForEach-Object { $_.ToString() }');
+  }
+  return lines.join('\n');
+}
+
 export function buildRemoteShell(os: string, workdir: string, script: string): string {
   if (os === 'windows') {
-    const body = [`Set-Location -LiteralPath ${powerShellQuote(workdir)}`, script].join('\n');
-    return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(body)}`;
+    return `powershell -NoProfile -NonInteractive -EncodedCommand ${encodePowerShell(buildWindowsShell(workdir, script))}`;
   }
   return `cd ${shellQuote(workdir)} && ${script}`;
 }
@@ -196,9 +221,9 @@ function connectRemote(
           options.onStderr?.(chunk);
         });
         stream.on('close', (code: number | null) => finish({ code, stdout, stderr }));
-        if (options.stdin !== undefined) {
-          stream.end(options.stdin);
-        }
+        // An open stdin pipe makes PowerShell and cmd wait forever. EOF unless a
+        // caller is feeding the process (sudo -S).
+        stream.end(options.stdin);
       });
     });
 
